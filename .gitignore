@@ -1,0 +1,9 @@
+# Python Secrets & Virtual Environments
+__pycache__/
+*.env
+*.key
+.venv/
+venv/
+
+# Stop Myra's outputs from being uploaded
+Myra_Outputs/
