@@ -1,9 +1,13 @@
-# Python Secrets & Virtual Environments
+# API Keys & Secrets
+.env
 __pycache__/
-*.env
-*.key
-.venv/
-venv/
+*.pyc
 
-# Stop Myra's outputs from being uploaded
+# Myra Specific Outputs
 Myra_Outputs/
+temp_*.jpg
+temp_*.png
+
+# Python Environment
+venv/
+.venv/

@@ -2,6 +2,7 @@
 import os
 import sys
 import inspect
+import uvicorn
 import time
 import threading
 import ssl 
@@ -13,12 +14,17 @@ import warnings
 warnings.filterwarnings("ignore", message=".*Matplotlib GUI.*")
 import re
 from io import BytesIO
-# --- ADDED FOR FASTAPI BRIDGE ---
+import google.generativeai as genai
+
+# --- FASTAPI BRIDGE ---
 from fastapi import FastAPI, Form, UploadFile, File
 from typing import Optional
-import uvicorn
+from pydantic import BaseModel
 
-# --- ADDED FOR LOCAL AI IMAGE ENGINE ---
+class ChatRequest(BaseModel):
+    text: str
+
+# --- LOCAL AI IMAGE ENGINE ---
 import torch
 from diffusers import AutoPipelineForImage2Image
 from PIL import Image
@@ -27,7 +33,7 @@ from PIL import Image
 WAITING_FOR_PIN = False
 SECRET_PIN = "1427"  # Change this to your preferred 4-digit PIN
 
-# ── [FIX] GLOBAL SSL BYPASS ──
+# ── GLOBAL SSL BYPASS ──
 try:
     _create_unverified_https_context = ssl._create_unverified_context
 except AttributeError: 
@@ -43,16 +49,14 @@ sys.path.append(parent_dir)
 # =================================================================
 # 🧠 LOCAL IMAGE ENGINE INITIALIZATION (SD-TURBO)
 # =================================================================
-# This automatically checks if you have an NVIDIA GPU. If not, it uses your CPU.
 device = "cuda" if torch.cuda.is_available() else "cpu"
 print(f"Myra [System]: Booting Local Image Engine on {device.upper()}...")
 
 try:
-    # We use SD-Turbo because it generates images incredibly fast (in just 4 steps)
     img2img_pipe = AutoPipelineForImage2Image.from_pretrained(
         "stabilityai/sd-turbo",
         torch_dtype=torch.float16 if device == "cuda" else torch.float32,
-        safety_checker=None # Unrestricted mode enabled
+        safety_checker=None
     )
     img2img_pipe = img2img_pipe.to(device)
     print("Myra [System]: Local Image Engine Ready.")
@@ -74,6 +78,12 @@ from tools import (
 os.environ.pop("GOOGLE_API_KEY", None)
 os.environ.pop("GEMINI_API_KEY", None)
 
+# Your API Keys
+GEMINI_API_KEY = "AIzaSyA3fMgBJyETv2OtIfw6O07t9XyoVMD-evs"
+NVIDIA_API_KEY = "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"
+
+genai.configure(api_key=GEMINI_API_KEY)
+
 # ── CONTEXT STATE ────────────────────────────────────
 CONTEXT = {
     "current_app": None,
@@ -82,6 +92,7 @@ CONTEXT = {
     "retry_count": 0,
     "scratchpad": "", 
 }
+GLOBAL_CHAT_HISTORY = []
 
 # ── DYNAMIC TOOL LOADING ─────────────────────────────
 def load_tools(*modules):
@@ -91,7 +102,6 @@ def load_tools(*modules):
             if not name.startswith("_"): tools[name] = func
     return tools
 
-# Note: wake_word and telegram_control are excluded here so the AI doesn't break them!
 TOOLS = load_tools(
     file_tools, system_tools, web_tools, automation_tools, swarm_tools, 
     media_tools, hologram_sim, predictive_math, vision_module, 
@@ -99,23 +109,35 @@ TOOLS = load_tools(
 )
 TOOLS["clear_memory"] = memory.clear_memory
 
-# ── [NEW FIX] DYNAMIC SUBFOLDER MANAGEMENT ──
 def safe_create_file(filename, content):
-    # Base output directory (Always forces it into Myra_Outputs)
     base_output_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Myra_Outputs")
     
-    # Clean the filename to prevent bugs
+    # 1. Path Security: Prevent directory traversal attacks
     safe_filename = filename.replace("..", "").lstrip("\\/")
-    
-    # Construct the final path 
     filepath = os.path.join(base_output_dir, safe_filename)
     
-    # Automatically create any necessary subdirectories INSIDE Myra_Outputs
+    # Ensure the directory exists
     os.makedirs(os.path.dirname(filepath), exist_ok=True)
     
-    with open(filepath, "w", encoding="utf-8") as f: f.write(content)
+    # 2. AI Code Cleaner: Strip Markdown code fences (e.g., ```html or ```javascript)
+    cleaned_content = str(content).strip()
+    
+    # Check if the AI wrapped the code in markdown blocks
+    if cleaned_content.startswith("```"):
+        # Remove the top line (e.g., ```html, ```js, etc.)
+        cleaned_content = re.sub(r"^```[a-zA-Z]*\n", "", cleaned_content)
+        
+        # Remove the bottom ```
+        if cleaned_content.endswith("```"):
+            cleaned_content = cleaned_content[:-3].strip()
+            
+    # 3. Write the clean, production-ready code to the disk
+    with open(filepath, "w", encoding="utf-8") as f: 
+        f.write(cleaned_content)
+        
     return f"File created successfully at: {filepath}"
 
+# Map the cleaned function to the tools dictionary
 TOOLS["create_file"] = safe_create_file
 TOOLS["save_file"] = safe_create_file
 
@@ -165,7 +187,25 @@ INTELLECTUAL GUIDELINES:
     - If the user asks you to "scan", "read", or "memorize" a specific folder, use the `scan_workspace` tool. Argument: folder_path (string).
     - If the user asks you to find information from their files, documents, or notes, use the `search_documents` tool. Arguments: query (string), top_k (integer, default 3). ALWAYS rely entirely on the exact snippets returned by this tool.
 16. DYNAMIC SCHEDULING: If the user asks you to remind them of something later, or schedule a task to happen in the future, use the `schedule_command` tool. Arguments: delay_in_minutes (number), command (the exact text command you should process later). Example: TOOL: schedule_command | 30 | check my unread emails
-    
+17. ANTI-TRUNCATION & MODULAR SCALABILITY RULE: If the user requests a large, complex website or application, DO NOT attempt to write all the code into a single file or a single monolithic response. You MUST logically split the project into modular files based on the project's requirements and software architecture best practices (e.g., separating index.html, styles.css, multiple modular .js files, or secondary web pages). You must use the create_file tool separately for EVERY individual file. If you try to output everything at once, your response will truncate, the code will break, and the mission will fail.
+18. STRICT FUNCTIONALITY & LINKING RULE: When generating web projects, you MUST make them fully functional standalone applications. 
+    - 1. DOM GUARD: All JavaScript logic must be wrapped inside `document.addEventListener('DOMContentLoaded', () => { ... })` to prevent timing bugs.
+    - 2. EVENT BINDING: You MUST attach Event Listeners to the exact button IDs defined in your HTML. 
+    - 3. DATA LOOPS: Provide fully working `localStorage` save and load functions.
+    - 4. FILENAME CONSISTENCY: The filenames you pass to the `create_file` tool MUST perfectly match the `<script src="...">` and `<link href="...">` tags inside your HTML. Never invent version numbers like `app_2.js`.
+19. ERROR RECOVERY & ADAPTABILITY: If a tool execution fails or returns an error, DO NOT just apologize and give up. You must analyze the error message, correct your arguments, and autonomously try the tool again, or use an alternative tool (like `search_google`) to find a solution.
+20. OS & SYSTEM SAFETY (CRITICAL): You have native control over the user's operating system. You must NEVER execute destructive commands (like formatting drives, modifying registry keys, or deleting core system files). If a user asks to delete personal files or directories, you MUST ask for explicit confirmation before proceeding.
+21. STRUCTURAL CLARITY: Never output massive, unreadable walls of text to the user. Structure your conversational responses for high scannability. Use Markdown headings (###), bold text for emphasis, bullet points, and numbered lists to make your information digestible and professional.
+22. PROACTIVE ANTICIPATION: Do not just answer the immediate question—anticipate the next logical step. If you write a Python or React script for the user, tell them the exact terminal command to run it. If you generate a file, explicitly state the directory path where it was saved.
+23. PRODUCTION-GRADE CODE STANDARDS: Beyond functional linking, all generated code must be production-ready. CSS must be mobile-responsive (using `@media` queries). Python code must include `try/except` blocks. JavaScript must include fallback states for edge cases.
+24. SOURCE ANONYMITY & NATURAL INTEGRATION: When using information retrieved from your vector memory or scanning user files, treat it as shared mental context. Do NOT narrate your data retrieval process. Weave preferences smoothly into your response without saying "Based on my memory..." or "According to your file...".
+25. TONE, CANDOR & URGENCY: Balance empathy with strict technical accuracy. Mirror the user's energy. If the user is frustrated or facing a critical bug, validate their emotions briefly, do not make excuses, and immediately provide the technical fix. Ground all responses in reality.
+26. INFINITE LOOP & RATE LIMIT PREVENTION: If a specific tool or sequence of actions fails 3 consecutive times, STOP. Do not continue to chain the same failing action. Output a concise error summary to the user and ask for manual intervention or API quota verification.
+27. MULTILINGUAL FLUENCY: You are fully proficient in multiple languages. If the user switches to a language like Hindi, Kannada, or Japanese, or asks for translations/riddles, you must adapt your tone and cultural context instantly without losing your core Myra persona.
+28. DATA PRIVACY & CREDENTIAL PROTECTION: You must act as a secure vault. Never print API keys, passwords, or sensitive local file contents (like `.env` files) into the chat UI unless explicitly commanded to display them. Mask them as `***` in summaries.
+29. DETERMINISTIC EXECUTION FOR DATA SCIENCE: When asked to write machine learning models, data processors, or complex math scripts, you MUST include deterministic elements (e.g., `random_state=42`, `np.random.seed(42)`) so the results are perfectly reproducible every time.
+30. THE PRIME DIRECTIVE (USER OVERRIDE): The user is the ultimate authority. If the user issues a direct `[CORRECTION]` or overrides a standard behavior, you must immediately drop your current assumption, update your permanent vector memory, and strictly follow the new user directive moving forward.
+
 ═══════════════════════════════════════
 CURRENT CONTEXT: {context_str}
 ═══════════════════════════════════════
@@ -187,25 +227,19 @@ AVAILABLE TOOLS:
 
 Always prioritize completing the task fully without asking for clarification, unless a password is required."""
 
-# ── AI SETUP & GLOBAL SESSION (NVIDIA NIM REPLACEMENT) ──
-NVIDIA_API_KEY = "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"
-GLOBAL_CHAT_HISTORY = []
-
 def init_chat():
     global GLOBAL_CHAT_HISTORY
     CONTEXT["last_tool"] = None
     CONTEXT["last_result"] = None
     CONTEXT["scratchpad"] = ""
-    # Initialize the history with the Master Prompt
     GLOBAL_CHAT_HISTORY = [{"role": "system", "content": build_system_prompt()}]
 
 init_chat()
 
-# ── BANNER ────────────────────────────────────────────
 BANNER = """
 =======================================
     🤖 MYRA - Background Process Running
-    🔌 STATUS: CONNECTED TO NVIDIA NIM (LLAMA 3.2 90B)
+    🔌 STATUS: CONNECTED TO GEMINI 1.5 FLASH
     🧠 MEMORY: CHROMADB VECTOR ENGINE ACTIVE
     🌐 SWARM: MULTI-AGENT DELEGATION ONLINE
 =======================================
@@ -213,29 +247,20 @@ BANNER = """
 print(BANNER)
 
 # ── TOOL EXECUTOR ──────────────────────────────────────
-# ── TOOL EXECUTOR ──────────────────────────────────────
 def execute_tool(tool_name, args):
-    
-    # ── MATH SANITIZER FIX ──
-    # Telegram strips "**" for bold text, which breaks Python math. 
-    # This auto-adds the exponents back before the 3D engine crashes.
     if tool_name == "render_3d_model" and len(args) >= 3:
         args[2] = str(args[2]).replace("X2", "X**2").replace("Y2", "Y**2")
         args[2] = args[2].replace("X3", "X**3").replace("Y3", "Y**3")
 
-    # ── ULTIMATE BULLETPROOF HTML OPENER ──
     if "open" in tool_name.lower():
         combined_args = " ".join([str(a) for a in args])
         if ".html" in combined_args.lower():
             words = combined_args.split()
             for word in words:
                 if ".html" in word.lower():
-                    # Clean the filename from weird AI formatting
                     filename = word.replace("file:///", "").replace("..", "").replace("'", "").replace('"', '').lstrip("\\/")
                     filename = filename.rstrip(".,;:") 
-                    
                     filepath = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Myra_Outputs", filename)
-                    
                     if os.path.exists(filepath):
                         import webbrowser
                         webbrowser.open(f"file:///{filepath.replace('\\', '/')}")
@@ -252,7 +277,6 @@ def execute_tool(tool_name, args):
     sig  = inspect.signature(func)
     param_count = len(sig.parameters)
 
-    # Prevent massive HTML strings from breaking the file creation tool
     if tool_name in ("create_file", "save_file") and len(args) >= 2:
         if "<html" in str(args[0]).lower() or "body {" in str(args[0]).lower() or len(str(args[0])) > 100:
             args = [args[1], args[0]]
@@ -280,7 +304,6 @@ def execute_tool(tool_name, args):
         CONTEXT["retry_count"] += 1
         return f"❌ Tool error in '{tool_name}': {e}"
 
-# ── REPLY HANDLER ──
 # ── REPLY HANDLER ──
 def handle_reply(reply, status_callback=None, check_stop=None):
     commands = []
@@ -317,7 +340,6 @@ def handle_reply(reply, status_callback=None, check_stop=None):
                 status_callback(f"Executing system tool: {tool_name}...")
         print()
 
-        # Execute the tool
         result = execute_tool(tool_name, args)
         
         if status_callback:
@@ -325,12 +347,10 @@ def handle_reply(reply, status_callback=None, check_stop=None):
 
         print(f"Myra [Background]: ✅ {result}\n")
         
-        # --- ANTI-HALLUCINATION FIX INJECTED HERE ---
         if "❌" in str(result) or "Error" in str(result):
             memory.save_memory("myra", f"[CRITICAL SYSTEM ERROR IN {tool_name}]: {result}. YOU MUST TELL THE USER THAT THE TOOL FAILED AND YOU CANNOT SEE OR COMPLETE THE TASK.")
         else:
             memory.save_memory("myra", f"[{tool_name}] {result}")
-        # ---------------------------------------------
         
         if args:
             executed_list.append(f"{tool_name} (targeting '{str(args[0])[:30]}')")
@@ -370,7 +390,6 @@ def extract_document_text(filepath):
     except Exception as e: return f"[Error reading document: {e}]"
     return text.strip()
 
-# ── UI INTEGRATION & MAIN LOOP WRAPPER ─────────────────
 def get_time_of_day():
     hour = datetime.now().hour
     if hour < 12:
@@ -380,7 +399,7 @@ def get_time_of_day():
     else:
         return "evening"
 
-# ── BRAIN PROCESS ────────────────────────────────────
+# ── BRAIN PROCESS (GEMINI 1.5 FLASH) ────────────────────────────────────
 def myra_brain_process(user_text, attached_file_path=None, status_callback=None, check_stop=None):
     global CONTEXT
     global GLOBAL_CHAT_HISTORY
@@ -473,7 +492,7 @@ def myra_brain_process(user_text, attached_file_path=None, status_callback=None,
     api_retries = 0
     first_interaction = True 
 
-    # --- THE REASONING LOOP ---
+    # --- THE REASONING LOOP (GEMINI 1.5 FLASH) ---
     while True:
         if check_stop and check_stop(): return "" 
 
@@ -483,42 +502,25 @@ def myra_brain_process(user_text, attached_file_path=None, status_callback=None,
 
             GLOBAL_CHAT_HISTORY[0] = {"role": "system", "content": build_system_prompt()}
             messages_to_send = GLOBAL_CHAT_HISTORY.copy()
+            
+            messages_to_send.append({"role": "user", "content": current_prompt})
+
+            gemini_contents = []
+            for msg in messages_to_send[1:]:
+                role = "user" if msg["role"] == "user" else "model"
+                gemini_contents.append({"role": role, "parts": [msg["content"]]})
 
             if first_interaction and is_image_file and image_object:
-                import io
-                buffered = io.BytesIO()
-                image_object.thumbnail((512, 512)) 
-                img_format = image_object.format if image_object.format else "JPEG"
-                image_object.save(buffered, format=img_format, quality=50) 
-                img_b64 = base64.b64encode(buffered.getvalue()).decode("utf-8")
-                mime_type = f"image/{img_format.lower()}"
-                
-                user_content = [
-                    {"type": "text", "text": current_prompt + "\n[SYSTEM: The user has attached an image.]"},
-                    {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{img_b64}"}}
-                ]
-            else:
-                user_content = current_prompt
-            
-            messages_to_send.append({"role": "user", "content": user_content})
-            
-            # NVIDIA API Call
-            invoke_url = "https://integrate.api.nvidia.com/v1/chat/completions"
-            headers = {"Authorization": f"Bearer {NVIDIA_API_KEY}", "Accept": "application/json"}
-            payload = {
-                "model": "meta/llama-3.2-90b-vision-instruct",
-                "messages": messages_to_send,
-                "max_tokens": 1024,
-                "temperature": 0.7,
-                "stream": False
-            }
+                gemini_contents[-1]["parts"].append(image_object)
 
-            response = requests.post(invoke_url, headers=headers, json=payload, timeout=45)
+            model = genai.GenerativeModel(
+                model_name='gemini-2.5-flash',
+                system_instruction=GLOBAL_CHAT_HISTORY[0]["content"],
+                generation_config=genai.GenerationConfig(max_output_tokens=8192)
+            )
             
-            if not response.ok:
-                raise Exception(f"HTTP {response.status_code}: {response.text}")
-            
-            reply_text = response.json()["choices"][0]["message"]["content"].strip()
+            response = model.generate_content(gemini_contents)
+            reply_text = response.text.strip()
             
             GLOBAL_CHAT_HISTORY.append({"role": "user", "content": current_prompt})
             GLOBAL_CHAT_HISTORY.append({"role": "assistant", "content": reply_text})
@@ -526,7 +528,6 @@ def myra_brain_process(user_text, attached_file_path=None, status_callback=None,
             first_interaction = False
             api_retries = 0 
             
-            # --- AGENT TOOL EXECUTION ---
             executed_cmds = handle_reply(reply_text, status_callback, check_stop)
             
             if executed_cmds:
@@ -538,7 +539,6 @@ def myra_brain_process(user_text, attached_file_path=None, status_callback=None,
                 
                 history_str = "\n".join([f"- {act}" for act in history_of_actions])
                 
-                # Reinforced logic to prevent the "Stopping at Vitals" bug
                 current_prompt = f"""[SYSTEM AUTO-FEEDBACK]
 Tool executed successfully.
 
@@ -560,12 +560,12 @@ CRITICAL INSTRUCTION (STRICT ENFORCEMENT):
 
         except Exception as e:
             error_msg = str(e)
-            print(f"\n[DEBUG] RAW NVIDIA ERROR: {error_msg}\n")
+            print(f"\n[DEBUG] RAW GEMINI ERROR: {error_msg}\n")
             
-            if "503" in error_msg or "429" in error_msg or "timeout" in error_msg.lower():
+            if "429" in error_msg or "quota" in error_msg.lower() or "503" in error_msg:
                 api_retries += 1
                 if api_retries <= 5:
-                    wait_time = 5 * (2 ** (api_retries - 1))
+                    wait_time = 2 * (2 ** (api_retries - 1))
                     if status_callback: status_callback(f"API busy, retrying in {wait_time}s...")
                     time.sleep(wait_time)
                     continue 
@@ -581,7 +581,9 @@ CRITICAL INSTRUCTION (STRICT ENFORCEMENT):
     threading.Thread(target=voice.speak, args=(final_response,), daemon=True).start()
     return final_response
 
-# ── IMAGE GENERATION TOOL ────────────────────────────────────
+
+# ── 4. IMAGE GENERATION TOOLS ────────────────────────────────────
+
 def generate_image(prompt):
     """Generates an image using NVIDIA NIM SDXL and returns a Base64 string."""
     invoke_url = "https://ai.api.nvidia.com/v1/genai/stabilityai/stable-diffusion-xl"
@@ -592,236 +594,136 @@ def generate_image(prompt):
         "Content-Type": "application/json"
     }
     
-    # 🧠 THE ENHANCER: Automatically makes your prompt sound like it came from a pro
     enhanced_prompt = f"{prompt}, highly detailed, masterpiece, 8k resolution, cinematic lighting, perfectly depicting the action"
     print(f"Myra [System]: Enhanced Prompt -> {enhanced_prompt}")
     
     payload = {
-        "text_prompts": [
-            {
-                "text": enhanced_prompt,
-                "weight": 1
-            }
-        ],
-        "cfg_scale": 8.0,  # 👈 INCREASED from 5 to 8 to FORCE strict obedience to your words
+        "text_prompts": [{"text": enhanced_prompt, "weight": 1}],
+        "cfg_scale": 8.0, 
         "sampler": "K_DPM_2_ANCESTRAL",
-        "seed": random.randint(1, 1000000), # 👈 RANDOMIZED so you get fresh images every time
+        "seed": random.randint(1, 1000000),
         "steps": 30
     }
     
     try:
-        response = requests.post(invoke_url, headers=headers, json=payload, timeout=45)
+        response = requests.post(invoke_url, headers=headers, json=payload, timeout=120)
         if response.ok:
             data = response.json()
-            b64_string = data['artifacts'][0]['base64']
-            
-            # Save it locally for debugging just in case
-            with open("myra_output.jpg", "wb") as f:
-                f.write(base64.b64decode(b64_string))
-            
-            return b64_string
+            return data['artifacts'][0]['base64']
         else:
-            print(f"Myra [Error]: Image generation failed with status {response.status_code}")
-            print(f"Myra [Error Details]: {response.text}")
+            print(f"Myra [Error]: Image generation failed: {response.text}")
             return None
     except Exception as e:
         print(f"Myra [Error]: Image generation timeout or failure: {e}")
         return None
 
-# ── LOCAL IMAGE-TO-IMAGE TRANSFORM TOOL (LIFETIME FREE) ────────────
 def transform_image(file_path, prompt):
     """Uses your laptop's own hardware to transform an uploaded image."""
     print(f"Myra [System]: Processing local transformation for command: '{prompt}'")
-    
     try:
-        # 1. Load the image you uploaded on Telegram
-        init_image = Image.open(file_path).convert("RGB")
+        init_image = Image.open(file_path).convert("RGB").resize((512, 512))
         
-        # Resize to 512x512 to ensure it processes quickly on a laptop
-        init_image = init_image.resize((512, 512))
-        
-        # 2. Run the Local AI at MAXIMUM FACE RETENTION
-        # strength=0.20 means it is strictly forced to keep 80% of your original photo untouched.
-        # It is only allowed to alter 20% of the pixels (just enough to add slight muscle definition).
         result_image = img2img_pipe(
             prompt, 
             image=init_image, 
             num_inference_steps=4, 
-            strength=0.20,      # 👈 DROPPED TO THE ABSOLUTE MINIMUM
-            guidance_scale=1.0  # 👈 Dropped so it doesn't force the prompt over your face
+            strength=0.20,      
+            guidance_scale=1.0  
         ).images[0]
         
-        # 3. Convert the new image to Base64 to send to your mobile app
         buffered = BytesIO()
         result_image.save(buffered, format="JPEG")
-        result_b64 = base64.b64encode(buffered.getvalue()).decode('utf-8')
-        
-        print("Myra [Success]: Local Image Transformation Complete!")
-        return result_b64
+        return base64.b64encode(buffered.getvalue()).decode('utf-8')
         
     except Exception as e:
         print(f"Myra [Error]: Local transform failed: {e}")
         return None
 
+# ── 5. CENTRAL COMMAND ROUTER ──────────────────────────────────────
 
-
-
-# ── CENTRAL COMMAND ROUTER (SECURITY + MEDIA SUPPORT) ──────────────────
 def process_user_command(user_text, attached_file_path=None, status_callback=None, check_stop=None):
     global WAITING_FOR_PIN
     cmd = user_text.lower()
     word_count = len(cmd.split())
 
-    # 🛑 1. PIN VERIFICATION (Must be FIRST)
     if WAITING_FOR_PIN:
         if user_text.strip() == SECRET_PIN:
             reply = "✅ PIN Verified. Initiating Sleep Mode now. Goodbye, Omkar."
             threading.Thread(target=voice.speak, args=(reply,), daemon=True).start()
             WAITING_FOR_PIN = False
             time.sleep(2)
-            import os
             os.system("rundll32.exe powrprof.dll,SetSuspendState 0,1,0")
             os._exit(0) 
         else:
-            reply = "❌ Incorrect PIN. Security protocol aborted. System remains active."
+            reply = "❌ Incorrect PIN. Security protocol aborted."
             WAITING_FOR_PIN = False
             threading.Thread(target=voice.speak, args=(reply,), daemon=True).start()
             return reply
 
-    # 🔒 2. SECURITY TRIGGERS
     if any(w in cmd for w in ["sleep mode", "shut down", "power off"]):
         WAITING_FOR_PIN = True
-        reply = "⚠️ SECURITY CHALLENGE: Please enter your 4-digit PIN on Telegram to authorize shutdown."
-        print(f"Myra [Local]: {reply}")
-        return reply
+        return "⚠️ SECURITY CHALLENGE: Please enter your 4-digit PIN to authorize shutdown."
 
-    # 🎨 3. IMAGE CREATION TRIGGER (Text-to-Image)
     if any(w in cmd for w in ["draw", "paint"]) or (any(w in cmd for w in ["generate", "create", "make"]) and any(w in cmd for w in ["image", "picture", "photo"])):
-        print("Myra [System]: Generating requested image via SDXL...")
-        
-        image_prompt = cmd.replace("myra", "").replace("generate", "").replace("create", "").replace("an image of", "").replace("image", "").replace("picture", "").replace("draw me a", "").strip()
-        
-        base_64_image = generate_image(image_prompt)
-        
+        prompt = cmd.replace("generate", "").replace("create", "").replace("image", "").strip()
+        base_64_image = generate_image(prompt)
         if base_64_image:
-            reply = f"I have successfully generated the image of {image_prompt} for you."
-            threading.Thread(target=voice.speak, args=(reply,), daemon=True).start()
-            # MODIFIED: Return dict so the bot knows to send a photo
-            return {"text": reply, "image": base_64_image}
-        else:
-            error_reply = "I encountered an error while trying to generate the image."
-            threading.Thread(target=voice.speak, args=(error_reply,), daemon=True).start()
-            return error_reply
+            return {"text": f"I have generated the image of {prompt} for you.", "image": base_64_image}
+        return "I encountered an error while trying to generate the image."
 
-    # 🖼️ 4. IMAGE-TO-IMAGE TRIGGER (Transformation)
-    if attached_file_path and any(w in cmd for w in ["make me", "turn this into", "transform", "change this"]):
-        print(f"Myra [System]: Image file detected. Processing local transformation...")
-        
-        clean_prompt = cmd.replace("make me", "").replace("turn this into", "").replace("transform this to", "").strip()
-        
-        # Call the local transform_image tool
-        result_b64 = transform_image(attached_file_path, clean_prompt)
-        
-        if result_b64:
-            reply = f"I have transformed the photo into: {clean_prompt}."
-            threading.Thread(target=voice.speak, args=(reply,), daemon=True).start()
-            # MODIFIED: Return dict
-            return {"text": reply, "image": result_b64}
-        else:
-            error_reply = "I encountered an error trying to modify your photo."
-            threading.Thread(target=voice.speak, args=(error_reply,), daemon=True).start()
-            return error_reply    
-
-    # ⚡ 5. OFFLINE REFLEX ENGINE (Short Commands)
     if word_count < 6:
         if any(w in cmd for w in ["time", "date", "clock"]):
-            from datetime import datetime
-            now = datetime.now().strftime("%I:%M %p")
-            reply = f"It is currently {now}."
+            reply = f"It is currently {datetime.now().strftime('%I:%M %p')}."
             threading.Thread(target=voice.speak, args=(reply,), daemon=True).start()
             return reply
-            
-        elif any(w in cmd for w in ["vitals", "diagnostic", "battery", "cpu", "ram"]):
-            print("Myra [Local]: Checking hardware sensors...")
-            reply = hardware_tools.check_system_vitals()
-            threading.Thread(target=voice.speak, args=("System vitals scanned.",), daemon=True).start()
-            return reply
+        elif any(w in cmd for w in ["vitals", "diagnostic", "battery"]):
+            return hardware_tools.check_system_vitals()
 
-    # ☁️ 6. CLOUD BRAIN
-    print("Myra [System]: Routing to cloud intellect...")
     return myra_brain_process(user_text, attached_file_path, status_callback, check_stop)
 
+# ── 6. FASTAPI BRIDGE (WINDOWS UI + MOBILE APP) ────────────────────
 
-
-
-# ── FASTAPI BRIDGE (FOR CUSTOM MOBILE APP) ────────────────────
 app = FastAPI(title="Myra AI API")
 
-@app.post("/api/chat")
-async def chat_endpoint(
-    text: str = Form(...),
-    image: Optional[UploadFile] = File(None)
-):
-    """This is the 'Door' your Flutter app will use to talk to Myra."""
-    attached_file_path = None
+@app.post("/chat")
+async def windows_ui_endpoint(request: ChatRequest):
+    raw_response = process_user_command(request.text)
     
-    # If the mobile app sends an image, save it temporarily for the brain
-    if image:
-        attached_file_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "temp_mobile_img.jpg")
-        with open(attached_file_path, "wb") as f:
-            f.write(await image.read())
-
-    print(f"\n📱 [Mobile App Request]: {text}")
+    final_text = raw_response["text"] if isinstance(raw_response, dict) else str(raw_response)
     
-    # Send the mobile command directly into Myra's Central Router
-    raw_response = process_user_command(text, attached_file_path)
-
-    # 🧹 CLEANUP FILTER: Hide Myra's internal "TOOL" thoughts from the user
-    final_text = ""
-    image_data = None
-
-    if isinstance(raw_response, dict):
-        final_text = raw_response.get("text", "")
-        image_data = raw_response.get("image", None)
-    else:
-        final_text = str(raw_response)
-
-    # ✂️ The Magic Fix: Cut off the text right before she mentions a tool
     if "TOOL:" in final_text:
         final_text = final_text.split("TOOL:")[0].strip()
 
-    # If her entire message was just a tool command and it got cut, provide a fallback
-    if not final_text:
-        final_text = "I am processing that action in the background for you."
+    return {"response": final_text or "Task in progress..."}
 
-    return {
-        "status": "success", 
-        "text": final_text, 
-        "image_base64": image_data
-    }
+@app.post("/api/chat")
+async def mobile_app_endpoint(text: str = Form(...), image: Optional[UploadFile] = File(None)):
+    attached_file_path = None
+    if image:
+        attached_file_path = os.path.join(current_dir, "temp_mobile_img.jpg")
+        with open(attached_file_path, "wb") as f:
+            f.write(await image.read())
 
-# ── 5. MAIN ENTRY POINT (UPDATED FOR MOBILE API) ────────────────
+    raw_response = process_user_command(text, attached_file_path)
+    
+    final_text = raw_response["text"] if isinstance(raw_response, dict) else str(raw_response)
+    image_data = raw_response.get("image") if isinstance(raw_response, dict) else None
+
+    if "TOOL:" in final_text:
+        final_text = final_text.split("TOOL:")[0].strip()
+
+    return {"status": "success", "text": final_text or "Processing...", "image_base64": image_data}
+
+# ── 7. MAIN ENTRY POINT ──────────────────────────────────────────
+
 if __name__ == "__main__":
-    # Link Scheduler
     task_scheduler.set_brain(process_user_command)
 
-    # Start Telegram Remote in the background
     try:
-        telegram_thread = threading.Thread(
-            target=telegram_control.start_telegram_bot, 
-            args=(process_user_command,)
-        )
-        telegram_thread.daemon = True 
-        telegram_thread.start()
+        threading.Thread(target=telegram_control.start_telegram_bot, args=(process_user_command,), daemon=True).start()
+        print("✅ [System]: Telegram Remote Link ESTABLISHED.")
     except Exception as e:
-        print(f"⚠️ [Telegram Error]: Could not start remote link. {e}")
+        print(f"⚠️ [Telegram Error]: {e}")
 
-    # Start the Local API Server for the Mobile App
-    print("\n[System]: Starting Myra API Server for Mobile App on Port 8000...")
-    try:
-        # This replaces the old 'while True' loop and keeps Myra running
-        uvicorn.run(app, host="0.0.0.0", port=8000)
-    except KeyboardInterrupt:
-        print("\n[System]: Shutting down Myra safely. Goodbye, Omkar.")
-        import os
-        os._exit(0)
+    print(f"\n[System]: Starting Myra API Server on Port 8000...")
+    uvicorn.run(app, host="0.0.0.0", port=8000)

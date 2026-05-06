@@ -33,7 +33,7 @@ async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     os._exit(0)
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handles text and images, and sends generated media back to the user."""
+    """Handles text, images, and documents, and sends generated media back to the user."""
     user_id = update.effective_user.id
     
     if user_id != AUTHORIZED_USER_ID:
@@ -59,6 +59,24 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(f"❌ Failed to download image: {e}")
             return
             
+    # ── IF THE USER SENT A DOCUMENT (.js, .py, .txt, etc.) ──
+    elif update.message.document:
+        print("\n📱 [Telegram]: Receiving document file...")
+        try:
+            doc_file = await update.message.document.get_file()
+            file_name = update.message.document.file_name
+            
+            # Save it to the backend folder so Myra can read it
+            attached_file_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), file_name)
+            await doc_file.download_to_drive(attached_file_path)
+            
+            # Extract the caption or provide a default instruction
+            text = update.message.caption if update.message.caption else f"Please analyze this file: {file_name}"
+            print(f"📱 [Remote Command]: (Document Attached: {file_name}) {text}")
+        except Exception as e:
+            await update.message.reply_text(f"❌ Failed to download document: {e}")
+            return
+
     # ── IF THE USER SENT NORMAL TEXT ──
     elif update.message.text:
         text = update.message.text
@@ -104,8 +122,8 @@ def start_telegram_bot(callback_function):
         app = ApplicationBuilder().token(TOKEN).request(t_request).build()
         app.add_handler(CommandHandler("stop", stop_command))
         
-        # Filter for text and photos
-        app.add_handler(MessageHandler((filters.TEXT | filters.PHOTO) & (~filters.COMMAND), handle_message))
+        # CRITICAL FIX: Added filters.Document.ALL to intercept files
+        app.add_handler(MessageHandler((filters.TEXT | filters.PHOTO | filters.Document.ALL) & (~filters.COMMAND), handle_message))
         
         print("\n✅ [System]: Telegram Remote Link ESTABLISHED.")
         app.run_polling(drop_pending_updates=True) 

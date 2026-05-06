@@ -143,8 +143,8 @@ class MyraUI(tk.Tk):
         self.create_new_chat()
 
         # Initialize Spotlight
-        from frontend.spotlight import attach_spotlight
-        self.spotlight = attach_spotlight(self, self.ai_callback)
+        import spotlight
+        self.spotlight = spotlight.attach_spotlight(self, self.ai_callback)
 
     def load_background(self):
         if os.path.exists(self.bg_path):
@@ -707,3 +707,25 @@ class MyraUI(tk.Tk):
 def launch_ui(ai_callback):
     app = MyraUI(ai_callback)
     app.mainloop()
+    
+if __name__ == "__main__":
+    import requests
+
+    def backend_bridge(text, file_path=None, status_callback=None, check_stop=None):
+        """Connects the UI to the Backend running on Port 8000"""
+        if text == "clear" or text == "INIT_GREETING":
+            return "" 
+            
+        try:
+            url = "http://127.0.0.1:8000/chat"
+            payload = {"text": text}
+            response = requests.post(url, json=payload, timeout=120)
+            
+            if response.status_code == 200:
+                return response.json().get("response", "No response from Myra.")
+            else:
+                return f"Error: Backend returned status {response.status_code}"
+        except Exception as e:
+            return f"Myra is sleeping. Please ensure chatbot.py is running in the other terminal. (Error: {e})"
+
+    launch_ui(backend_bridge)
